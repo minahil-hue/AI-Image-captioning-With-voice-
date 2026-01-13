@@ -1,1 +1,8 @@
-
+streamlit
+transformers
+torch
+pillow
+requests
+soundfile
+streamlit-mic-recorder
+numpy
