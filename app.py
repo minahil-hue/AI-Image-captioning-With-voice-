@@ -9,6 +9,7 @@ import numpy as np
 from streamlit_mic_recorder import mic_recorder
 import tempfile
 import os
+import io
 
 # Page configuration
 st.set_page_config(
@@ -78,17 +79,24 @@ def load_image_from_url(url):
 def transcribe_audio(audio_data, sample_rate, processor, model):
     """Transcribe audio to text"""
     try:
-        # Ensure audio is float32 and normalized
-        if audio_data.dtype != np.float32:
+        # Ensure audio is float32
+        if audio_data.dtype == np.int16:
+            audio_data = audio_data.astype(np.float32) / 32768.0
+        elif audio_data.dtype == np.int32:
+            audio_data = audio_data.astype(np.float32) / 2147483648.0
+        elif audio_data.dtype != np.float32:
             audio_data = audio_data.astype(np.float32)
         
-        # Normalize if needed
+        # Convert stereo to mono if needed
+        if len(audio_data.shape) > 1:
+            audio_data = np.mean(audio_data, axis=1)
+        
+        # Normalize
         if np.abs(audio_data).max() > 1.0:
             audio_data = audio_data / np.abs(audio_data).max()
         
-        # Resample if needed (Whisper expects 16kHz)
+        # Resample to 16kHz if needed
         if sample_rate != 16000:
-            # Simple resampling for compatibility
             duration = len(audio_data) / sample_rate
             target_length = int(duration * 16000)
             audio_data = np.interp(
@@ -109,22 +117,58 @@ def transcribe_audio(audio_data, sample_rate, processor, model):
     except Exception as e:
         return f"Error transcribing audio: {str(e)}"
 
+def load_audio_from_bytes(audio_bytes):
+    """Load audio from bytes (for mic recorder)"""
+    try:
+        # Try to read directly from bytes
+        audio_data, sample_rate = sf.read(io.BytesIO(audio_bytes))
+        return audio_data, sample_rate, None
+    except Exception as e:
+        # If that fails, try saving to temp file with different extensions
+        for ext in ['.wav', '.webm', '.ogg']:
+            try:
+                with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp_file:
+                    tmp_file.write(audio_bytes)
+                    tmp_path = tmp_file.name
+                
+                audio_data, sample_rate = sf.read(tmp_path)
+                os.unlink(tmp_path)
+                return audio_data, sample_rate, None
+            except:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+                continue
+        
+        return None, None, f"Error loading audio: {str(e)}"
+
+def load_audio_from_file(uploaded_file):
+    """Load audio from uploaded file"""
+    try:
+        audio_bytes = uploaded_file.read()
+        audio_data, sample_rate = sf.read(io.BytesIO(audio_bytes))
+        return audio_data, sample_rate, None
+    except Exception as e:
+        # Fallback: save to temp file
+        try:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(uploaded_file.name)[1]) as tmp_file:
+                uploaded_file.seek(0)
+                tmp_file.write(uploaded_file.read())
+                tmp_path = tmp_file.name
+            
+            audio_data, sample_rate = sf.read(tmp_path)
+            os.unlink(tmp_path)
+            return audio_data, sample_rate, None
+        except Exception as e2:
+            return None, None, f"Error loading audio: {str(e2)}"
+
 def load_audio_from_url(url):
     """Load audio from URL"""
     try:
         response = requests.get(url, timeout=15)
         response.raise_for_status()
         
-        # Save to temporary file
-        with tempfile.NamedTemporaryFile(delete=False, suffix='.wav') as tmp_file:
-            tmp_file.write(response.content)
-            tmp_path = tmp_file.name
-        
-        # Read audio
-        audio_data, sample_rate = sf.read(tmp_path)
-        
-        # Clean up
-        os.unlink(tmp_path)
+        audio_bytes = response.content
+        audio_data, sample_rate = sf.read(io.BytesIO(audio_bytes))
         
         return audio_data, sample_rate, None
     except Exception as e:
@@ -293,34 +337,30 @@ with main_tab2:
         
         if audio:
             try:
-                # Save recorded audio to temporary file
-                with tempfile.NamedTemporaryFile(delete=False, suffix='.wav') as tmp_file:
-                    tmp_file.write(audio['bytes'])
-                    tmp_path = tmp_file.name
-                
-                # Read audio
-                audio_data, sample_rate = sf.read(tmp_path)
-                
-                # Clean up
-                os.unlink(tmp_path)
-                
                 # Display audio player
                 st.audio(audio['bytes'], format='audio/wav')
                 
-                with st.spinner("Transcribing audio..."):
-                    transcription = transcribe_audio(audio_data, sample_rate, speech_processor, speech_model)
+                # Load audio from bytes
+                with st.spinner("Loading audio..."):
+                    audio_data, sample_rate, error = load_audio_from_bytes(audio['bytes'])
                 
-                st.success("Transcription Complete!")
-                st.markdown("### 📝 Transcription:")
-                st.info(transcription)
-                
-                st.session_state.last_transcription = transcription
-                
-                # Check for voice commands
-                st.markdown("---")
-                st.markdown("#### 🎯 Smart Features")
-                if st.button("Process as Voice Command", key="voice_cmd_mic"):
-                    process_voice_command(transcription, img_processor, img_model)
+                if error:
+                    st.error(error)
+                else:
+                    with st.spinner("Transcribing audio..."):
+                        transcription = transcribe_audio(audio_data, sample_rate, speech_processor, speech_model)
+                    
+                    st.success("Transcription Complete!")
+                    st.markdown("### 📝 Transcription:")
+                    st.info(transcription)
+                    
+                    st.session_state.last_transcription = transcription
+                    
+                    # Check for voice commands
+                    st.markdown("---")
+                    st.markdown("#### 🎯 Smart Features")
+                    if st.button("Process as Voice Command", key="voice_cmd_mic"):
+                        process_voice_command(transcription, img_processor, img_model)
                 
             except Exception as e:
                 st.error(f"Error processing recorded audio: {str(e)}")
@@ -336,34 +376,30 @@ with main_tab2:
         
         if uploaded_audio is not None:
             try:
-                # Save to temporary file
-                with tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(uploaded_audio.name)[1]) as tmp_file:
-                    tmp_file.write(uploaded_audio.read())
-                    tmp_path = tmp_file.name
-                
-                # Read audio
-                audio_data, sample_rate = sf.read(tmp_path)
-                
-                # Clean up
-                os.unlink(tmp_path)
-                
                 # Display audio player
-                st.audio(uploaded_audio, format=f'audio/{uploaded_audio.type.split("/")[-1]}')
+                st.audio(uploaded_audio)
                 
-                with st.spinner("Transcribing audio..."):
-                    transcription = transcribe_audio(audio_data, sample_rate, speech_processor, speech_model)
+                # Load audio
+                with st.spinner("Loading audio..."):
+                    audio_data, sample_rate, error = load_audio_from_file(uploaded_audio)
                 
-                st.success("Transcription Complete!")
-                st.markdown("### 📝 Transcription:")
-                st.info(transcription)
-                
-                st.session_state.last_transcription = transcription
-                
-                # Check for voice commands
-                st.markdown("---")
-                st.markdown("#### 🎯 Smart Features")
-                if st.button("Process as Voice Command", key="voice_cmd_upload"):
-                    process_voice_command(transcription, img_processor, img_model)
+                if error:
+                    st.error(error)
+                else:
+                    with st.spinner("Transcribing audio..."):
+                        transcription = transcribe_audio(audio_data, sample_rate, speech_processor, speech_model)
+                    
+                    st.success("Transcription Complete!")
+                    st.markdown("### 📝 Transcription:")
+                    st.info(transcription)
+                    
+                    st.session_state.last_transcription = transcription
+                    
+                    # Check for voice commands
+                    st.markdown("---")
+                    st.markdown("#### 🎯 Smart Features")
+                    if st.button("Process as Voice Command", key="voice_cmd_upload"):
+                        process_voice_command(transcription, img_processor, img_model)
                 
             except Exception as e:
                 st.error(f"Error processing uploaded audio: {str(e)}")
